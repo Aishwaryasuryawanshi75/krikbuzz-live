@@ -1,0 +1,35 @@
+# One-click free Render Blueprint deploy (single URL for UI + REST API + WebSocket!)
+services:
+  - type: web
+    name: krikbuzz-live
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22.15.0
+      - key: JWT_SECRET
+        generateValue: true
+      - key: SIMULATOR_ENABLED
+        value: "true"
+      - key: SIMULATOR_INTERVAL_MS
+        value: "2500"
+      - key: ADMIN_EMAIL
+        value: admin@krikbuzz.live
+      - key: ADMIN_PASSWORD
+        value: Admin@123
+      # Optional: attach free Neon/Supabase Postgres URL so data survives redeploys
+      - key: DATABASE_URL
+        sync: false
+      # Optional: add Gemini / Groq / OpenRouter key for live LLM commentary & Q&A
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: REDIS_URL
+        sync: false
