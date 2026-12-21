@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import { getDb } from '../db.js';
+import { ChatMessageModel, type ChatMessageDoc } from '../models.js';
 import { requireAuth } from '../auth.js';
 import { moderateChatMessage } from '../ai/moderation.js';
 import { SlidingWindowRateLimiter } from '../services/rateLimit.js';
@@ -22,33 +22,20 @@ export function createChatRouter(manager: MatchEngineManager, pubsub: MatchPubSu
         res.status(404).json({ error: `Match '${matchId}' not found.` });
         return;
       }
-      const db = getDb();
-      const rows = await db.all<{
-        id: string;
-        match_id: string;
-        user_id: string;
-        user_name: string;
-        user_role: string;
-        text: string;
-        created_at: string;
-      }>(
-        `SELECT id, match_id, user_id, user_name, user_role, text, created_at
-         FROM chat_messages
-         WHERE match_id = ?
-         ORDER BY created_at DESC
-         LIMIT 60`,
-        [matchId]
-      );
+      const docs = await ChatMessageModel.find({ matchId }, { _id: 0 })
+        .sort({ createdAt: -1 })
+        .limit(60)
+        .lean<ChatMessageDoc[]>();
 
       res.json({
-        messages: rows.reverse().map((r) => ({
+        messages: docs.reverse().map((r) => ({
           id: r.id,
-          matchId: r.match_id,
-          userId: r.user_id,
-          userName: r.user_name,
-          userRole: r.user_role,
+          matchId: r.matchId,
+          userId: r.userId,
+          userName: r.userName,
+          userRole: r.userRole,
           text: r.text,
-          createdAt: r.created_at,
+          createdAt: r.createdAt,
         })),
       });
     } catch (err) {
@@ -117,12 +104,7 @@ export function createChatRouter(manager: MatchEngineManager, pubsub: MatchPubSu
         createdAt: new Date().toISOString(),
       };
 
-      const db = getDb();
-      await db.run(
-        `INSERT INTO chat_messages (id, match_id, user_id, user_name, user_role, text, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [message.id, message.matchId, message.userId, message.userName, message.userRole, message.text, message.createdAt]
-      );
+      await ChatMessageModel.create(message);
 
       await pubsub.publish(matchId, {
         type: 'chat',

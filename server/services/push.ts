@@ -1,13 +1,7 @@
 import webpush from 'web-push';
 import { config } from '../config.js';
-import type { Database } from '../db.js';
+import { PushSubscriptionModel, type PushSubscriptionDoc } from '../models.js';
 import type { BallEvent } from '../cricket/engine.js';
-
-interface PushRow {
-  endpoint: string;
-  p256dh: string;
-  auth: string;
-}
 
 class PushNotificationService {
   private publicKey = '';
@@ -38,13 +32,14 @@ class PushNotificationService {
     return this.configured;
   }
 
-  async notifyWicket(db: Database, ball: BallEvent): Promise<void> {
+  async notifyWicket(ball: BallEvent): Promise<void> {
     if (!this.configured || !ball.isWicket) return;
     try {
-      const subs = await db.all<PushRow>(
-        `SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE match_id IS NULL OR match_id = ?`,
-        [ball.matchId]
-      );
+      const subs = await PushSubscriptionModel.find(
+        { $or: [{ matchId: null }, { matchId: ball.matchId }] },
+        { _id: 0, endpoint: 1, p256dh: 1, auth: 1 }
+      ).lean<Array<Pick<PushSubscriptionDoc, 'endpoint' | 'p256dh' | 'auth'>>>();
+
       if (subs.length === 0) return;
 
       const payload = JSON.stringify({
@@ -67,7 +62,7 @@ class PushNotificationService {
           } catch (err: unknown) {
             const statusCode = (err as { statusCode?: number }).statusCode;
             if (statusCode === 404 || statusCode === 410) {
-              await db.run('DELETE FROM push_subscriptions WHERE endpoint = ?', [sub.endpoint]);
+              await PushSubscriptionModel.deleteOne({ endpoint: sub.endpoint });
             }
           }
         })

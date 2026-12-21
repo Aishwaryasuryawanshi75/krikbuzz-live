@@ -1,13 +1,21 @@
-import type { Database } from '../db.js';
 import type { MatchPubSub } from '../hub/pubsub.js';
 import { config } from '../config.js';
+import {
+  BallModel,
+  InningsSummaryModel,
+  MatchModel,
+  PredictionModel,
+  type BallDoc,
+  type InningsSummaryDoc,
+  type MatchDoc,
+  type PredictionDoc,
+} from '../models.js';
 import { MATCHES, getMatchConfig, type MatchConfig } from './data.js';
 import {
   applyDelivery,
   buildFactSheet,
   buildPublicScoreboard,
   createMatchState,
-  getActiveInnings,
   pickWeightedOutcome,
   replayBallsToState,
   scorePrediction,
@@ -23,26 +31,6 @@ import { generateBallCommentary } from '../ai/commentary.js';
 import { generateInningsSummary, type InningsSummaryPayload } from '../ai/summary.js';
 import { pushService } from '../services/push.js';
 
-interface MatchDbRow {
-  id: string;
-  current_cycle: number;
-  last_seq: number;
-}
-
-interface BallOutcomeRow {
-  seq: number;
-  event_json: string;
-  commentary: string | null;
-  commentary_source: string | null;
-}
-
-interface PendingPredictionRow {
-  id: string;
-  user_id: string;
-  user_name: string;
-  bucket: PredictionBucket;
-}
-
 export interface LeaderboardEntry {
   rank: number;
   userId: string;
@@ -55,7 +43,6 @@ export interface LeaderboardEntry {
 }
 
 export class MatchEngineManager {
-  private db: Database;
   private pubsub: MatchPubSub;
   private states = new Map<string, MatchRuntimeState>();
   private timers = new Map<string, NodeJS.Timeout>();
@@ -63,8 +50,7 @@ export class MatchEngineManager {
   private processingMatches = new Set<string>();
   private summariesCache = new Map<string, InningsSummaryPayload[]>();
 
-  constructor(db: Database, pubsub: MatchPubSub) {
-    this.db = db;
+  constructor(pubsub: MatchPubSub) {
     this.pubsub = pubsub;
   }
 
@@ -73,77 +59,65 @@ export class MatchEngineManager {
       await this.hydrateMatch(match);
     }
 
-    // Load cached summaries for current cycle
     for (const match of MATCHES) {
       const state = this.states.get(match.id);
       if (!state) continue;
-      const rows = await this.db.all<{
-        id: string;
-        match_id: string;
-        cycle: number;
-        innings: number;
-        batting_team: string;
-        runs: number;
-        wickets: number;
-        overs: string;
-        headline: string;
-        highlights_json: string;
-        provider: string;
-        created_at: string;
-      }>(
-        `SELECT * FROM innings_summaries WHERE match_id = ? AND cycle = ? ORDER BY innings ASC`,
-        [match.id, state.cycle]
-      );
+      const docs = await InningsSummaryModel.find({
+        matchId: match.id,
+        cycle: state.cycle,
+      })
+        .sort({ innings: 1 })
+        .lean<InningsSummaryDoc[]>();
+
       this.summariesCache.set(
         match.id,
-        rows.map((r) => ({
+        docs.map((r) => ({
           id: r.id,
-          matchId: r.match_id,
+          matchId: r.matchId,
           cycle: r.cycle,
           innings: r.innings as 1 | 2,
-          battingTeam: r.batting_team,
+          battingTeam: r.battingTeam,
           runs: r.runs,
           wickets: r.wickets,
           overs: r.overs,
           headline: r.headline,
-          highlights: JSON.parse(r.highlights_json) as string[],
+          highlights: r.highlights,
           provider: r.provider as InningsSummaryPayload['provider'],
-          createdAt: r.created_at,
+          createdAt: r.createdAt,
         }))
       );
     }
   }
 
   private async hydrateMatch(match: MatchConfig): Promise<void> {
-    const row = await this.db.get<MatchDbRow>(
-      'SELECT id, current_cycle, last_seq FROM matches WHERE id = ?',
-      [match.id]
-    );
-    const cycle = row?.current_cycle ?? 1;
-    const dbLastSeq = row?.last_seq ?? 0;
+    const doc = await MatchModel.findOne(
+      { id: match.id },
+      { _id: 0, id: 1, currentCycle: 1, lastSeq: 1 }
+    ).lean<Pick<MatchDoc, 'id' | 'currentCycle' | 'lastSeq'> | null>();
 
-    const ballRows = await this.db.all<BallOutcomeRow>(
-      `SELECT seq, event_json, commentary, commentary_source
-       FROM balls
-       WHERE match_id = ? AND cycle = ?
-       ORDER BY seq ASC`,
-      [match.id, cycle]
-    );
+    const cycle = doc?.currentCycle ?? 1;
+    const dbLastSeq = doc?.lastSeq ?? 0;
 
-    if (ballRows.length === 0) {
-      const state = createMatchState(match, cycle, dbLastSeq);
-      this.states.set(match.id, state);
+    const ballDocs = await BallModel.find(
+      { matchId: match.id, cycle },
+      { _id: 0, seq: 1, event: 1, commentary: 1, commentarySource: 1 }
+    )
+      .sort({ seq: 1 })
+      .lean<Array<Pick<BallDoc, 'seq' | 'event' | 'commentary' | 'commentarySource'>>>();
+
+    if (ballDocs.length === 0) {
+      this.states.set(match.id, createMatchState(match, cycle, dbLastSeq));
       return;
     }
 
-    const replayInput = ballRows.map((r) => {
-      const ev = JSON.parse(r.event_json) as BallEvent;
+    const replayInput = ballDocs.map((r) => {
+      const ev = r.event as BallEvent;
       return {
         seq: Number(r.seq),
         outcome: ev.outcome,
         timestamp: ev.timestamp,
-        commentary: r.commentary,
-        commentarySource: r.commentary_source,
+        commentary: r.commentary ?? null,
+        commentarySource: r.commentarySource ?? null,
       };
     });
 
@@ -267,14 +241,21 @@ export class MatchEngineManager {
     this.states.set(matchId, nextState);
     this.summariesCache.set(matchId, []);
 
-    await this.db.run(
-      `UPDATE matches SET current_cycle = ?, last_seq = ?, status = 'live', updated_at = ? WHERE id = ?`,
-      [nextCycle, keepSeq, nextState.updatedAt, matchId]
+    await MatchModel.updateOne(
+      { id: matchId },
+      {
+        $set: {
+          currentCycle: nextCycle,
+          lastSeq: keepSeq,
+          status: 'live',
+          updatedAt: nextState.updatedAt,
+        },
+      }
     );
 
-    // Keep demo database lean while preserving recent replay window (last 180 balls across cycles)
+    // Keep demo collection lean while preserving recent replay window (last 180 balls)
     if (keepSeq > 300) {
-      await this.db.run(`DELETE FROM balls WHERE match_id = ? AND seq < ?`, [matchId, keepSeq - 180]);
+      await BallModel.deleteMany({ matchId, seq: { $lt: keepSeq - 180 } });
     }
 
     const scoreboard = buildPublicScoreboard(nextState);
@@ -290,7 +271,7 @@ export class MatchEngineManager {
   }
 
   /**
-   * Bowls one delivery, persists it, immediately fans out via WS (sub-second, NEVER waiting for AI),
+   * Bowls one delivery, persists to MongoDB, immediately fans out via WS/Redis (AI never blocks),
    * scores completed over predictions, triggers async AI commentary, innings summary (G2), and push alerts.
    */
   async bowlDelivery(matchId: string, forcedOutcome?: DeliveryOutcome): Promise<BallEvent> {
@@ -311,51 +292,43 @@ export class MatchEngineManager {
       const outcome = forcedOutcome ?? pickWeightedOutcome(currentState);
       const event = applyDelivery(currentState, outcome);
 
-      // 1. Persist ball + update match seq
-      await this.db.run(
-        `INSERT INTO balls (
-          match_id, seq, cycle, innings, over_number, ball_in_over, display_over,
-          is_legal, runs_total, runs_bat, runs_extra, extra_type, is_wicket,
-          wicket_kind, dismissed_batter, batter, non_striker, bowler, label,
-          score_runs, score_wickets, score_legal_balls, score_overs, score_run_rate,
-          target, commentary, commentary_source, event_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          event.matchId,
-          event.seq,
-          event.cycle,
-          event.innings,
-          event.over,
-          event.ballInOver,
-          event.displayOver,
-          event.isLegal ? 1 : 0,
-          event.runsTotal,
-          event.runsBat,
-          event.runsExtra,
-          event.extraType,
-          event.isWicket ? 1 : 0,
-          event.wicketKind,
-          event.dismissedBatter,
-          event.batter,
-          event.nonStriker,
-          event.bowler,
-          event.label,
-          event.score.runs,
-          event.score.wickets,
-          event.score.legalBalls,
-          event.score.overs,
-          event.score.runRate,
-          event.score.target,
-          null,
-          null,
-          JSON.stringify(event),
-          event.timestamp,
-        ]
-      );
+      // 1. Persist ball + update match seq in MongoDB
+      await BallModel.create({
+        matchId: event.matchId,
+        seq: event.seq,
+        cycle: event.cycle,
+        innings: event.innings,
+        overNumber: event.over,
+        ballInOver: event.ballInOver,
+        displayOver: event.displayOver,
+        isLegal: event.isLegal,
+        outcome: event.outcome,
+        label: event.label,
+        runsTotal: event.runsTotal,
+        runsBat: event.runsBat,
+        runsExtra: event.runsExtra,
+        extraType: event.extraType,
+        isWicket: event.isWicket,
+        wicketKind: event.wicketKind,
+        dismissedBatter: event.dismissedBatter,
+        batter: event.batter,
+        nonStriker: event.nonStriker,
+        bowler: event.bowler,
+        scoreRuns: event.score.runs,
+        scoreWickets: event.score.wickets,
+        scoreLegalBalls: event.score.legalBalls,
+        scoreOvers: event.score.overs,
+        scoreRunRate: event.score.runRate,
+        target: event.score.target,
+        commentary: null,
+        commentarySource: null,
+        event,
+        createdAt: event.timestamp,
+      });
 
-      await this.db.run(
-        `UPDATE matches SET last_seq = ?, status = 'live', updated_at = ? WHERE id = ?`,
-        [event.seq, event.timestamp, event.matchId]
+      await MatchModel.updateOne(
+        { id: event.matchId },
+        { $set: { lastSeq: event.seq, status: 'live', updatedAt: event.timestamp } }
       );
 
       // 2. IMMEDIATELY fan out the ball event over WebSocket / Redis — AI NEVER blocks the live feed!
@@ -375,14 +348,13 @@ export class MatchEngineManager {
 
       // 5. Async push notification on wickets (Bonus)
       if (event.isWicket) {
-        void pushService.notifyWicket(this.db, event);
+        void pushService.notifyWicket(event);
       }
 
       // 6. Async AI innings summary with 3 highlights when an innings ends (G2)
       if (event.inningsCompleted) {
         const finishedInnings = event.innings === 1 ? currentState.innings1 : currentState.innings2;
         if (finishedInnings) {
-          // Clone shallow snapshot so cycle reset can't mutate while summarizing
           const snapshot = JSON.parse(JSON.stringify(finishedInnings));
           void this.generateAndPublishSummary(event.matchId, event.cycle, snapshot);
         }
@@ -400,9 +372,16 @@ export class MatchEngineManager {
       event.commentary = result.text;
       event.commentarySource = result.source;
 
-      await this.db.run(
-        `UPDATE balls SET commentary = ?, commentary_source = ? WHERE match_id = ? AND seq = ?`,
-        [result.text, result.source, event.matchId, event.seq]
+      await BallModel.updateOne(
+        { matchId: event.matchId, seq: event.seq },
+        {
+          $set: {
+            commentary: result.text,
+            commentarySource: result.source,
+            'event.commentary': result.text,
+            'event.commentarySource': result.source,
+          },
+        }
       );
 
       await this.pubsub.publish(event.matchId, {
@@ -424,26 +403,10 @@ export class MatchEngineManager {
   ): Promise<void> {
     try {
       const summary = await generateInningsSummary(matchId, cycle, inningsSnapshot);
-      await this.db.run(
-        `INSERT INTO innings_summaries (
-          id, match_id, cycle, innings, batting_team, runs, wickets, overs,
-          headline, highlights_json, provider, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (match_id, cycle, innings) DO NOTHING`,
-        [
-          summary.id,
-          summary.matchId,
-          summary.cycle,
-          summary.innings,
-          summary.battingTeam,
-          summary.runs,
-          summary.wickets,
-          summary.overs,
-          summary.headline,
-          JSON.stringify(summary.highlights),
-          summary.provider,
-          summary.createdAt,
-        ]
+      await InningsSummaryModel.updateOne(
+        { matchId: summary.matchId, cycle: summary.cycle, innings: summary.innings },
+        { $setOnInsert: summary },
+        { upsert: true }
       );
 
       const currentState = this.states.get(matchId);
@@ -473,21 +436,25 @@ export class MatchEngineManager {
     actualRuns: number
   ): Promise<void> {
     try {
-      const pending = await this.db.all<PendingPredictionRow>(
-        `SELECT id, user_id, user_name, bucket
-         FROM predictions
-         WHERE match_id = ? AND cycle = ? AND innings = ? AND over_number = ? AND status = 'pending'`,
-        [matchId, cycle, innings, overNumber]
-      );
+      const pending = await PredictionModel.find(
+        { matchId, cycle, innings, overNumber, status: 'pending' },
+        { _id: 0, id: 1, bucket: 1 }
+      ).lean<Array<Pick<PredictionDoc, 'id' | 'bucket'>>>();
 
       const now = new Date().toISOString();
       for (const pred of pending) {
-        const scored = scorePrediction(pred.bucket, actualRuns);
-        await this.db.run(
-          `UPDATE predictions
-           SET status = ?, actual_runs = ?, actual_bucket = ?, points_awarded = ?, scored_at = ?
-           WHERE id = ?`,
-          [scored.status, actualRuns, scored.actualBucket, scored.points, now, pred.id]
+        const scored = scorePrediction(pred.bucket as PredictionBucket, actualRuns);
+        await PredictionModel.updateOne(
+          { id: pred.id },
+          {
+            $set: {
+              status: scored.status,
+              actualRuns,
+              actualBucket: scored.actualBucket,
+              pointsAwarded: scored.points,
+              scoredAt: now,
+            },
+          }
         );
       }
 
@@ -513,46 +480,42 @@ export class MatchEngineManager {
   }
 
   async getLeaderboard(matchId: string): Promise<LeaderboardEntry[]> {
-    const rows = await this.db.all<{
-      user_id: string;
-      user_name: string;
-      points: number | string;
-      exact_hits: number | string;
-      adjacent_hits: number | string;
-      total_predictions: number | string;
-    }>(
-      `SELECT
-         user_id,
-         MAX(user_name) AS user_name,
-         SUM(points_awarded) AS points,
-         SUM(CASE WHEN status = 'exact' THEN 1 ELSE 0 END) AS exact_hits,
-         SUM(CASE WHEN status = 'adjacent' THEN 1 ELSE 0 END) AS adjacent_hits,
-         COUNT(*) AS total_predictions
-       FROM predictions
-       WHERE match_id = ?
-       GROUP BY user_id
-       ORDER BY SUM(points_awarded) DESC,
-                SUM(CASE WHEN status = 'exact' THEN 1 ELSE 0 END) DESC,
-                COUNT(*) ASC,
-                MAX(user_name) ASC
-       LIMIT 50`,
-      [matchId]
-    );
+    const rows = await PredictionModel.aggregate<{
+      _id: string;
+      name: string;
+      points: number;
+      exactHits: number;
+      adjacentHits: number;
+      totalPredictions: number;
+    }>([
+      { $match: { matchId } },
+      {
+        $group: {
+          _id: '$userId',
+          name: { $last: '$userName' },
+          points: { $sum: '$pointsAwarded' },
+          exactHits: { $sum: { $cond: [{ $eq: ['$status', 'exact'] }, 1, 0] } },
+          adjacentHits: { $sum: { $cond: [{ $eq: ['$status', 'adjacent'] }, 1, 0] } },
+          totalPredictions: { $sum: 1 },
+        },
+      },
+      { $sort: { points: -1, exactHits: -1, totalPredictions: 1, name: 1 } },
+      { $limit: 50 },
+    ]);
 
     return rows.map((r, i) => {
-      const points = Number(r.points ?? 0);
-      const exactHits = Number(r.exact_hits ?? 0);
-      const adjacentHits = Number(r.adjacent_hits ?? 0);
-      const total = Number(r.total_predictions ?? 0);
-      const accuracy = total > 0 ? Math.round(((exactHits + adjacentHits * 0.5) / total) * 100) : 0;
+      const accuracy =
+        r.totalPredictions > 0
+          ? Math.round(((r.exactHits + r.adjacentHits * 0.5) / r.totalPredictions) * 100)
+          : 0;
       return {
         rank: i + 1,
-        userId: r.user_id,
-        name: r.user_name,
-        points,
-        exactHits,
-        adjacentHits,
-        totalPredictions: total,
+        userId: r._id,
+        name: r.name,
+        points: r.points,
+        exactHits: r.exactHits,
+        adjacentHits: r.adjacentHits,
+        totalPredictions: r.totalPredictions,
         accuracy,
       };
     });

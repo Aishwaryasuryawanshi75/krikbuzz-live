@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import { config } from './config.js';
-import { initDb, closeDb } from './db.js';
+import { connectMongo, closeMongo, getDbStatus } from './db.js';
 import { initSchema, seedInitialData } from './schema.js';
 import { MatchPubSub } from './hub/pubsub.js';
 import { MatchWebSocketHub } from './hub/ws.js';
@@ -33,23 +33,19 @@ export interface ServerInstance {
 }
 
 export async function createKrikbuzzServer(options?: {
-  sqlitePath?: string;
-  databaseUrl?: string;
+  mongodbUri?: string;
   enableSimulator?: boolean;
 }): Promise<ServerInstance> {
-  const db = await initDb({
-    sqlitePath: options?.sqlitePath,
-    databaseUrl: options?.databaseUrl,
-  });
-  await initSchema(db);
-  await seedInitialData(db);
+  await connectMongo(options?.mongodbUri);
+  await initSchema();
+  await seedInitialData();
 
   const pubsub = new MatchPubSub();
   await pubsub.init();
 
   pushService.init();
 
-  const manager = new MatchEngineManager(db, pubsub);
+  const manager = new MatchEngineManager(pubsub);
   await manager.init();
 
   const app = express();
@@ -63,14 +59,15 @@ export async function createKrikbuzzServer(options?: {
   app.use(express.json({ limit: '1mb' }));
 
   const server = http.createServer(app);
-  const hub = new MatchWebSocketHub(server, db, pubsub, (matchId) => manager.getScoreboard(matchId));
+  const hub = new MatchWebSocketHub(server, pubsub, (matchId) => manager.getScoreboard(matchId));
 
   // Required contract: GET /api/health -> { "status": "ok" }
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
+      stack: 'MERN',
       uptimeSec: Math.floor(process.uptime()),
-      database: db.dialect,
+      database: getDbStatus(),
       redis: pubsub.isRedisEnabled(),
       aiProvider: getActiveAiProvider(),
       wsClients: hub.getConnectedCount(),
@@ -119,7 +116,7 @@ export async function createKrikbuzzServer(options?: {
     hub.close();
     await pubsub.close();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    await closeDb();
+    await closeMongo();
   }
 
   return { app, server, manager, hub, pubsub, close };
@@ -131,7 +128,7 @@ if (isMain) {
   createKrikbuzzServer()
     .then(({ server }) => {
       server.listen(config.port, '0.0.0.0', () => {
-        console.log(`🏏 Krikbuzz Live listening on http://localhost:${config.port}`);
+        console.log(`🏏 Krikbuzz Live (MERN) listening on http://localhost:${config.port}`);
         console.log(`   WebSocket hub ready at ws://localhost:${config.port}/ws?matchId=demo&since=0`);
         console.log(`   AI provider: ${getActiveAiProvider()}`);
       });

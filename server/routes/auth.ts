@@ -1,17 +1,9 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import { getDb } from '../db.js';
+import { UserModel, type UserDoc } from '../models.js';
 import { hashPassword, verifyPassword, signToken, requireAuth, type UserRole } from '../auth.js';
 
 export const authRouter = Router();
-
-interface UserRow {
-  id: string;
-  email: string;
-  name: string;
-  password_hash: string;
-  role: UserRole;
-}
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -34,8 +26,7 @@ authRouter.post('/signup', async (req, res) => {
       return;
     }
 
-    const db = getDb();
-    const existing = await db.get<{ id: string }>('SELECT id FROM users WHERE email = ?', [email]);
+    const existing = await UserModel.findOne({ email }, { _id: 1 }).lean();
     if (existing) {
       res.status(409).json({ error: 'An account with this email already exists.' });
       return;
@@ -49,15 +40,19 @@ authRouter.post('/signup', async (req, res) => {
       role: 'fan' as UserRole,
     };
 
-    await db.run(
-      `INSERT INTO users (id, email, name, password_hash, role, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [user.id, user.email, user.name, hashPassword(password), user.role, new Date().toISOString()]
-    );
+    await UserModel.create({
+      ...user,
+      passwordHash: hashPassword(password),
+      createdAt: new Date(),
+    });
 
     const token = signToken(user);
     res.status(201).json({ token, user });
-  } catch (err) {
+  } catch (err: unknown) {
+    if ((err as { code?: number })?.code === 11000) {
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
     console.error('[auth/signup]', err);
     res.status(500).json({ error: 'Failed to create account.' });
   }
@@ -73,22 +68,21 @@ authRouter.post('/login', async (req, res) => {
       return;
     }
 
-    const db = getDb();
-    const row = await db.get<UserRow>(
-      'SELECT id, email, name, password_hash, role FROM users WHERE email = ?',
-      [email]
-    );
+    const doc = await UserModel.findOne(
+      { email },
+      { _id: 0, id: 1, email: 1, name: 1, passwordHash: 1, role: 1 }
+    ).lean<Pick<UserDoc, 'id' | 'email' | 'name' | 'passwordHash' | 'role'> | null>();
 
-    if (!row || !verifyPassword(password, row.password_hash)) {
+    if (!doc || !verifyPassword(password, doc.passwordHash)) {
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
 
     const user = {
-      id: row.id,
-      email: row.email,
-      name: row.name,
-      role: (row.role === 'admin' ? 'admin' : 'fan') as UserRole,
+      id: doc.id,
+      email: doc.email,
+      name: doc.name,
+      role: (doc.role === 'admin' ? 'admin' : 'fan') as UserRole,
     };
 
     const token = signToken(user);

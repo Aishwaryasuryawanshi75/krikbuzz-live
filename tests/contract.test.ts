@@ -1,5 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import mongoose from 'mongoose';
 import WebSocket from 'ws';
 import { createKrikbuzzServer, type ServerInstance } from '../server/index.js';
 import { config } from '../server/config.js';
@@ -27,7 +28,7 @@ function connectWs(url: string): Promise<{ ws: WebSocket; messages: BallMsg[] }>
   });
 }
 
-describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () => {
+describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests (MongoDB)', () => {
   let instance: ServerInstance;
   let baseUrl: string;
   let wsBase: string;
@@ -35,9 +36,12 @@ describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () =
   let adminToken: string;
 
   before(async () => {
+    const testDbUri =
+      process.env.TEST_MONGODB_URI ||
+      `mongodb://127.0.0.1:27017/krikbuzz_test_${Date.now()}`;
+
     instance = await createKrikbuzzServer({
-      sqlitePath: ':memory:',
-      databaseUrl: '',
+      mongodbUri: testDbUri,
       enableSimulator: false,
     });
     await new Promise<void>((resolve) => instance.server.listen(0, '127.0.0.1', () => resolve()));
@@ -48,18 +52,22 @@ describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () =
   });
 
   after(async () => {
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase().catch(() => undefined);
+    }
     await instance.close();
   });
 
-  it('GET /api/health returns { status: "ok" }', async () => {
+  it('GET /api/health returns { status: "ok", database: "mongodb" }', async () => {
     const res = await fetch(`${baseUrl}/api/health`);
     assert.equal(res.status, 200);
-    const body = (await res.json()) as { status: string };
+    const body = (await res.json()) as { status: string; database: string; stack: string };
     assert.equal(body.status, 'ok');
+    assert.equal(body.database, 'mongodb');
+    assert.equal(body.stack, 'MERN');
   });
 
   it('enforces auth signup/login and server-side roles (fan vs admin)', async () => {
-    // Public signup attempts to inject role: 'admin' — must be forced to 'fan'
     const signupRes = await fetch(`${baseUrl}/api/auth/signup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -75,7 +83,6 @@ describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () =
     assert.equal(signupData.user.role, 'fan');
     fanToken = signupData.token;
 
-    // Login as seeded admin
     const adminRes = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -86,18 +93,15 @@ describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () =
     assert.equal(adminData.user.role, 'admin');
     adminToken = adminData.token;
 
-    // Unauthenticated simulate -> 401
     const unauthSim = await fetch(`${baseUrl}/api/matches/demo/simulate`, { method: 'POST' });
     assert.equal(unauthSim.status, 401);
 
-    // Fan simulate -> 403
     const fanSim = await fetch(`${baseUrl}/api/matches/demo/simulate`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${fanToken}` },
     });
     assert.equal(fanSim.status, 403);
 
-    // Admin simulate -> 200
     const okSim = await fetch(`${baseUrl}/api/matches/demo/simulate`, {
       method: 'POST',
       headers: {
@@ -128,7 +132,6 @@ describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () =
     });
     assert.equal(simRes.status, 200);
 
-    // Wait until all 50 clients receive seq 2 (must finish well under 1000ms)
     const deadline = t0 + 1000;
     while (Date.now() < deadline) {
       const allReceived = clients.every((c) => c.messages.some((m) => m.seq === 2));
@@ -145,7 +148,6 @@ describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () =
   });
 
   it('replays missed balls in order on reconnect before live ones', async () => {
-    // Current seq is 2; simulate 3 missed balls (seq 3, 4, 5)
     for (const outcome of ['1', 'W', '4']) {
       const r = await fetch(`${baseUrl}/api/matches/demo/simulate`, {
         method: 'POST',
@@ -158,20 +160,14 @@ describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () =
       assert.equal(r.status, 200);
     }
 
-    // REST replay contract
     const ballsRes = await fetch(`${baseUrl}/api/matches/demo/balls?since=2`);
     assert.equal(ballsRes.status, 200);
     const ballsBody = (await ballsRes.json()) as { balls: BallMsg[] };
-    assert.deepEqual(
-      ballsBody.balls.map((b) => b.seq),
-      [3, 4, 5]
-    );
+    assert.deepEqual(ballsBody.balls.map((b) => b.seq), [3, 4, 5]);
 
-    // WS reconnect with since=2
     const client = await connectWs(`${wsBase}/ws?matchId=demo&since=2`);
     await new Promise((r) => setTimeout(r, 80));
 
-    // Now send live ball seq 6
     await fetch(`${baseUrl}/api/matches/demo/simulate`, {
       method: 'POST',
       headers: {
@@ -182,15 +178,11 @@ describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () =
     });
     await new Promise((r) => setTimeout(r, 80));
 
-    assert.deepEqual(
-      client.messages.map((m) => m.seq),
-      [3, 4, 5, 6]
-    );
+    assert.deepEqual(client.messages.map((m) => m.seq), [3, 4, 5, 6]);
     client.ws.close();
   });
 
   it('handles predictions locking, duplicate prevention, scoring, and leaderboard', async () => {
-    // Over 1 has already started (seq 6 is ball 0.5) -> locked (409)
     const lockedRes = await fetch(`${baseUrl}/api/matches/demo/predictions`, {
       method: 'POST',
       headers: {
@@ -201,7 +193,6 @@ describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () =
     });
     assert.equal(lockedRes.status, 409);
 
-    // Predict Over 2 -> 6-10 (201)
     const predRes = await fetch(`${baseUrl}/api/matches/demo/predictions`, {
       method: 'POST',
       headers: {
@@ -212,7 +203,6 @@ describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () =
     });
     assert.equal(predRes.status, 201);
 
-    // Duplicate prediction for Over 2 -> 409
     const dupRes = await fetch(`${baseUrl}/api/matches/demo/predictions`, {
       method: 'POST',
       headers: {
@@ -223,8 +213,7 @@ describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () =
     });
     assert.equal(dupRes.status, 409);
 
-    // Complete Over 1 (1 legal ball left) and bowl Over 2 with 7 runs (exact match for 6-10 -> 10 pts)
-    const sequence = ['0', '1', '1', '2', '1', '1', '1']; // first '0' finishes Over 1; next 6 = 7 runs in Over 2
+    const sequence = ['0', '1', '1', '2', '1', '1', '1'];
     for (const outcome of sequence) {
       await fetch(`${baseUrl}/api/matches/demo/simulate`, {
         method: 'POST',
@@ -235,7 +224,7 @@ describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () =
         body: JSON.stringify({ outcome }),
       });
     }
-    await new Promise((r) => setTimeout(r, 100));
+    await new Promise((r) => setTimeout(r, 150));
 
     const lbRes = await fetch(`${baseUrl}/api/matches/demo/leaderboard`);
     assert.equal(lbRes.status, 200);
@@ -246,7 +235,6 @@ describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () =
   });
 
   it('enforces chat AI moderation (422) and rate limit (429 after 5/10s)', async () => {
-    // Abusive message -> 422
     const badRes = await fetch(`${baseUrl}/api/matches/demo/chat`, {
       method: 'POST',
       headers: {
@@ -257,7 +245,6 @@ describe('Contract, Realtime 50-Client Fan-Out & Replay Integration Tests', () =
     });
     assert.equal(badRes.status, 422);
 
-    // 5 valid messages succeed, 6th returns 429
     for (let i = 1; i <= 5; i++) {
       const ok = await fetch(`${baseUrl}/api/matches/demo/chat`, {
         method: 'POST',

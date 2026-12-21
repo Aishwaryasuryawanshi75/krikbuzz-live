@@ -1,6 +1,6 @@
 import type { Server as HttpServer } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
-import type { Database } from '../db.js';
+import { BallModel, type BallDoc } from '../models.js';
 import type { MatchPubSub, HubEventMessage } from './pubsub.js';
 import type { BallEvent, PublicScoreboard } from '../cricket/engine.js';
 
@@ -13,22 +13,14 @@ interface ClientState {
   isAlive: boolean;
 }
 
-export interface BallRowDb {
-  match_id: string;
-  seq: number;
-  event_json: string;
-  commentary: string | null;
-  commentary_source: string | null;
-}
-
-export function rowToBallEvent(row: BallRowDb): BallEvent {
-  const ev = JSON.parse(row.event_json) as BallEvent;
-  if (row.commentary) {
-    ev.commentary = row.commentary;
-    ev.commentarySource = row.commentary_source;
+export function docToBallEvent(doc: Pick<BallDoc, 'seq' | 'event' | 'commentary' | 'commentarySource'>): BallEvent {
+  const ev = { ...(doc.event as BallEvent) };
+  if (doc.commentary) {
+    ev.commentary = doc.commentary;
+    ev.commentarySource = doc.commentarySource ?? null;
   }
   ev.type = 'ball';
-  ev.seq = Number(row.seq);
+  ev.seq = Number(doc.seq);
   return ev;
 }
 
@@ -36,18 +28,15 @@ export class MatchWebSocketHub {
   private wss: WebSocketServer;
   private clientsByMatch = new Map<string, Set<ClientState>>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
-  private db: Database;
   private pubsub: MatchPubSub;
   private getScoreboardFn: (matchId: string) => PublicScoreboard | null;
   private matchHandlers = new Map<string, (msg: HubEventMessage) => void>();
 
   constructor(
     server: HttpServer,
-    db: Database,
     pubsub: MatchPubSub,
     getScoreboardFn: (matchId: string) => PublicScoreboard | null
   ) {
-    this.db = db;
     this.pubsub = pubsub;
     this.getScoreboardFn = getScoreboardFn;
 
@@ -155,7 +144,6 @@ export class MatchWebSocketHub {
     });
 
     ws.on('message', (data) => {
-      // Allow lightweight client ping or manual sync request
       try {
         const msg = JSON.parse(data.toString()) as { type?: string };
         if (msg.type === 'ping') {
@@ -187,22 +175,21 @@ export class MatchWebSocketHub {
 
     try {
       // 1. Replay every missed ball strictly after `since`, in ascending `seq` order, BEFORE live messages
-      const missedRows = await this.db.all<BallRowDb>(
-        `SELECT match_id, seq, event_json, commentary, commentary_source
-         FROM balls
-         WHERE match_id = ? AND seq > ?
-         ORDER BY seq ASC`,
-        [matchId, since]
-      );
+      const missedDocs = await BallModel.find(
+        { matchId, seq: { $gt: since } },
+        { _id: 0, seq: 1, event: 1, commentary: 1, commentarySource: 1 }
+      )
+        .sort({ seq: 1 })
+        .lean<Array<Pick<BallDoc, 'seq' | 'event' | 'commentary' | 'commentarySource'>>>();
 
-      for (const row of missedRows) {
-        const ev = rowToBallEvent(row);
+      for (const doc of missedDocs) {
+        const ev = docToBallEvent(doc);
         if (ev.seq <= client.lastSentBallSeq) continue;
         client.lastSentBallSeq = ev.seq;
         this.sendJson(ws, ev);
       }
 
-      // 2. Flush any live messages buffered while replay SQL query ran (deduplicating by seq)
+      // 2. Flush any live messages buffered while replay Mongo query ran (deduplicating by seq)
       const buffered = client.buffer.splice(0, client.buffer.length);
       for (const msg of buffered) {
         if (msg.type === 'ball' && typeof msg.seq === 'number') {
@@ -221,7 +208,7 @@ export class MatchWebSocketHub {
         type: 'connected',
         matchId,
         since,
-        replayedCount: missedRows.length,
+        replayedCount: missedDocs.length,
         lastSeq: client.lastSentBallSeq,
         scoreboard,
         serverTime: Date.now(),

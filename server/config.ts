@@ -1,6 +1,5 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
-import path from 'node:path';
 
 function parseBool(value: string | undefined, fallback: boolean): boolean {
   if (value === undefined || value === '') return fallback;
@@ -31,9 +30,10 @@ export const config = {
   adminPassword: process.env.ADMIN_PASSWORD || 'Admin@123',
   adminName: process.env.ADMIN_NAME || 'Match Admin',
 
-  databaseUrl: process.env.DATABASE_URL?.trim() || '',
-  sqlitePath: path.resolve(process.env.SQLITE_PATH || './data/krikbuzz.sqlite'),
+  // MongoDB (MERN Stack): use MongoDB Atlas free M0 URI in production
+  mongodbUri: process.env.MONGODB_URI?.trim() || 'mongodb://127.0.0.1:27017/krikbuzz-live',
 
+  // Redis Pub/Sub (G1: scale WebSocket hub across multiple instances)
   redisUrl: process.env.REDIS_URL?.trim() || '',
 
   simulatorEnabled: parseBool(process.env.SIMULATOR_ENABLED, true),

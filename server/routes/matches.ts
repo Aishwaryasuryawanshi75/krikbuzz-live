@@ -1,8 +1,8 @@
 import { Router } from 'express';
-import { getDb } from '../db.js';
+import { BallModel, type BallDoc } from '../models.js';
 import { MATCHES } from '../cricket/data.js';
 import type { MatchEngineManager } from '../cricket/simulator.js';
-import { rowToBallEvent, type BallRowDb } from '../hub/ws.js';
+import { docToBallEvent } from '../hub/ws.js';
 
 export function createMatchesRouter(manager: MatchEngineManager): Router {
   const router = Router();
@@ -52,16 +52,14 @@ export function createMatchesRouter(manager: MatchEngineManager): Router {
       const parsedSince = typeof rawSince === 'string' ? Number.parseInt(rawSince, 10) : 0;
       const since = Number.isFinite(parsedSince) && parsedSince >= 0 ? parsedSince : 0;
 
-      const db = getDb();
-      const rows = await db.all<BallRowDb>(
-        `SELECT match_id, seq, event_json, commentary, commentary_source
-         FROM balls
-         WHERE match_id = ? AND seq > ?
-         ORDER BY seq ASC`,
-        [matchId, since]
-      );
+      const docs = await BallModel.find(
+        { matchId, seq: { $gt: since } },
+        { _id: 0, seq: 1, event: 1, commentary: 1, commentarySource: 1 }
+      )
+        .sort({ seq: 1 })
+        .lean<Array<Pick<BallDoc, 'seq' | 'event' | 'commentary' | 'commentarySource'>>>();
 
-      const balls = rows.map(rowToBallEvent);
+      const balls = docs.map(docToBallEvent);
       res.json({ balls, since, lastSeq: balls.length > 0 ? balls[balls.length - 1].seq : since });
     } catch (err) {
       console.error('[matches/balls]', err);

@@ -1,34 +1,30 @@
-# G1: Scale Krikbuzz Live WebSocket hub across 2 instances using Redis Pub/Sub + PostgreSQL
+# G1: Scale Krikbuzz Live (MERN Stack) WebSocket hub across 2 instances with Redis Pub/Sub + MongoDB
 services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodata:/data/db
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
     ports:
       - "6379:6379"
 
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: krikbuzz
-      POSTGRES_PASSWORD: krikbuzz_password
-      POSTGRES_DB: krikbuzz
-    ports:
-      - "5432:5432"
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-
   app-1:
     build: .
     restart: unless-stopped
     depends_on:
+      - mongo
       - redis
-      - postgres
     environment:
       NODE_ENV: production
       PORT: 3001
+      MONGODB_URI: mongodb://mongo:27017/krikbuzz-live
       REDIS_URL: redis://redis:6379
-      DATABASE_URL: postgres://krikbuzz:krikbuzz_password@postgres:5432/krikbuzz
       JWT_SECRET: dev-cluster-secret-change-in-prod
       SIMULATOR_ENABLED: "true"
       SIMULATOR_INTERVAL_MS: "2500"
@@ -39,13 +35,13 @@ services:
     build: .
     restart: unless-stopped
     depends_on:
+      - mongo
       - redis
-      - postgres
     environment:
       NODE_ENV: production
       PORT: 3002
+      MONGODB_URI: mongodb://mongo:27017/krikbuzz-live
       REDIS_URL: redis://redis:6379
-      DATABASE_URL: postgres://krikbuzz:krikbuzz_password@postgres:5432/krikbuzz
       JWT_SECRET: dev-cluster-secret-change-in-prod
       # Only one instance drives the ball simulator; app-2 receives & fans out via Redis pub/sub!
       SIMULATOR_ENABLED: "false"
@@ -53,4 +49,4 @@ services:
       - "3002:3002"
 
 volumes:
-  pgdata:
+  mongodata:

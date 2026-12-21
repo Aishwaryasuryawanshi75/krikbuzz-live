@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import { getDb } from '../db.js';
+import { PredictionModel, type PredictionDoc } from '../models.js';
 import { requireAuth } from '../auth.js';
 import { isOverLockedForPrediction, isValidBucket } from '../cricket/engine.js';
 import type { MatchEngineManager } from '../cricket/simulator.js';
@@ -17,42 +17,27 @@ export function createPredictionsRouter(manager: MatchEngineManager): Router {
         return;
       }
 
-      const db = getDb();
-      const rows = await db.all<{
-        id: string;
-        cycle: number;
-        innings: number;
-        over_number: number;
-        bucket: string;
-        status: string;
-        actual_runs: number | null;
-        actual_bucket: string | null;
-        points_awarded: number;
-        created_at: string;
-        scored_at: string | null;
-      }>(
-        `SELECT id, cycle, innings, over_number, bucket, status, actual_runs, actual_bucket,
-                points_awarded, created_at, scored_at
-         FROM predictions
-         WHERE match_id = ? AND user_id = ?
-         ORDER BY created_at DESC
-         LIMIT 40`,
-        [matchId, req.user!.id]
-      );
+      const docs = await PredictionModel.find(
+        { matchId, userId: req.user!.id },
+        { _id: 0 }
+      )
+        .sort({ createdAt: -1 })
+        .limit(40)
+        .lean<PredictionDoc[]>();
 
       res.json({
-        predictions: rows.map((r) => ({
+        predictions: docs.map((r) => ({
           id: r.id,
-          cycle: Number(r.cycle),
-          innings: Number(r.innings),
-          over: Number(r.over_number),
+          cycle: r.cycle,
+          innings: r.innings,
+          over: r.overNumber,
           bucket: r.bucket,
           status: r.status,
-          actualRuns: r.actual_runs,
-          actualBucket: r.actual_bucket,
-          pointsAwarded: Number(r.points_awarded),
-          createdAt: r.created_at,
-          scoredAt: r.scored_at,
+          actualRuns: r.actualRuns ?? null,
+          actualBucket: r.actualBucket ?? null,
+          pointsAwarded: r.pointsAwarded,
+          createdAt: r.createdAt,
+          scoredAt: r.scoredAt ?? null,
         })),
       });
     } catch (err) {
@@ -93,55 +78,55 @@ export function createPredictionsRouter(manager: MatchEngineManager): Router {
         return;
       }
 
-      const db = getDb();
-      const existing = await db.get<{ id: string }>(
-        `SELECT id FROM predictions
-         WHERE match_id = ? AND cycle = ? AND user_id = ? AND innings = ? AND over_number = ?`,
-        [matchId, state.cycle, req.user!.id, innings, over]
-      );
+      const existing = await PredictionModel.findOne(
+        { matchId, cycle: state.cycle, userId: req.user!.id, innings, overNumber: over },
+        { _id: 1 }
+      ).lean();
+
       if (existing) {
         res.status(409).json({ error: `You already submitted a prediction for Innings ${innings}, Over ${over}.` });
         return;
       }
 
-      const prediction = {
-        id: `prd_${crypto.randomUUID().slice(0, 12)}`,
+      const createdAt = new Date().toISOString();
+      const id = `prd_${crypto.randomUUID().slice(0, 12)}`;
+
+      await PredictionModel.create({
+        id,
         matchId,
         cycle: state.cycle,
         userId: req.user!.id,
         userName: req.user!.name,
         innings,
-        over,
+        overNumber: over,
         bucket,
         status: 'pending',
         actualRuns: null,
         actualBucket: null,
         pointsAwarded: 0,
-        createdAt: new Date().toISOString(),
-      };
+        createdAt,
+        scoredAt: null,
+      });
 
-      await db.run(
-        `INSERT INTO predictions (
-          id, match_id, cycle, user_id, user_name, innings, over_number, bucket,
-          status, points_awarded, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)`,
-        [
-          prediction.id,
-          prediction.matchId,
-          prediction.cycle,
-          prediction.userId,
-          prediction.userName,
-          prediction.innings,
-          prediction.over,
-          prediction.bucket,
-          prediction.createdAt,
-        ]
-      );
-
-      res.status(201).json({ prediction });
+      res.status(201).json({
+        prediction: {
+          id,
+          matchId,
+          cycle: state.cycle,
+          userId: req.user!.id,
+          userName: req.user!.name,
+          innings,
+          over,
+          bucket,
+          status: 'pending',
+          actualRuns: null,
+          actualBucket: null,
+          pointsAwarded: 0,
+          createdAt,
+        },
+      });
     } catch (err: unknown) {
-      const msg = (err as Error)?.message || '';
-      if (msg.toLowerCase().includes('unique') || msg.toLowerCase().includes('duplicate')) {
+      if ((err as { code?: number })?.code === 11000) {
         res.status(409).json({ error: 'Duplicate prediction for this over is not allowed.' });
         return;
       }

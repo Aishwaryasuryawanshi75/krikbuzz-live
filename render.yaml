@@ -1,4 +1,4 @@
-# One-click free Render Blueprint deploy (single URL for UI + REST API + WebSocket!)
+# One-click free Render Blueprint deploy for MERN Stack (UI + Express API + WebSocket on 1 URL!)
 services:
   - type: web
     name: krikbuzz-live
@@ -23,8 +23,8 @@ services:
         value: admin@krikbuzz.live
       - key: ADMIN_PASSWORD
         value: Admin@123
-      # Optional: attach free Neon/Supabase Postgres URL so data survives redeploys
-      - key: DATABASE_URL
+      # Required: free MongoDB Atlas M0 connection string
+      - key: MONGODB_URI
         sync: false
       # Optional: add Gemini / Groq / OpenRouter key for live LLM commentary & Q&A
       - key: GEMINI_API_KEY

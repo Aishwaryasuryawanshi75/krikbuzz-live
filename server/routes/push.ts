@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { getDb } from '../db.js';
+import { PushSubscriptionModel } from '../models.js';
 import { optionalAuth } from '../auth.js';
 import { pushService } from '../services/push.js';
 
@@ -22,19 +22,19 @@ pushRouter.post('/subscribe', optionalAuth, async (req, res) => {
       return;
     }
 
-    const db = getDb();
-    await db.run(
-      `INSERT INTO push_subscriptions (endpoint, p256dh, auth, user_id, match_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT (endpoint) DO NOTHING`,
-      [
-        subscription.endpoint,
-        subscription.keys.p256dh,
-        subscription.keys.auth,
-        req.user?.id ?? null,
-        matchId,
-        new Date().toISOString(),
-      ]
+    await PushSubscriptionModel.updateOne(
+      { endpoint: subscription.endpoint },
+      {
+        $setOnInsert: {
+          endpoint: subscription.endpoint,
+          p256dh: subscription.keys.p256dh,
+          auth: subscription.keys.auth,
+          userId: req.user?.id ?? null,
+          matchId,
+          createdAt: new Date().toISOString(),
+        },
+      },
+      { upsert: true }
     );
 
     res.status(201).json({ subscribed: true });
@@ -51,8 +51,7 @@ pushRouter.post('/unsubscribe', async (req, res) => {
       res.status(400).json({ error: 'Endpoint is required.' });
       return;
     }
-    const db = getDb();
-    await db.run('DELETE FROM push_subscriptions WHERE endpoint = ?', [endpoint]);
+    await PushSubscriptionModel.deleteOne({ endpoint });
     res.json({ subscribed: false });
   } catch (err) {
     console.error('[push/unsubscribe]', err);
