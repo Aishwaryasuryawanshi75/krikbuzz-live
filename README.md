@@ -1,8 +1,57 @@
 # Krikbuzz Live — MERN Stack Real-Time Cricket Match Centre with AI
 
+- **Live Demo**: https://krikbuzz-live-7jab.onrender.com
+- **Health Check**: https://krikbuzz-live-7jab.onrender.com/api/health
+- **Architecture & Trade-Offs**: [ARCHITECTURE.md](ARCHITECTURE.md)
+
 Built on the **MERN Stack** (**MongoDB** + Mongoose, **Express 5**, **React 19** + Vite + Tailwind, **Node.js**) with native `ws` WebSockets, Redis Pub/Sub scaling (G1), AI innings summaries (G2), offline PWA scorecard, wicket push notifications, and voice "Ask the match".
 
 Single-service architecture: the Express + WebSocket server also serves the compiled React SPA so your frontend, REST API, and WebSocket hub share **one free HTTPS URL** with zero CORS issues.
+
+---
+
+## Feature Status
+
+| ID | Requirement | Status | Notes |
+| --- | --- | --- | --- |
+| **M1** | Auth & roles (`fan` / `admin`) | ✅ Done | Salted `scrypt` + HS256 JWT; signup forced to `fan`; `/simulate` enforces `401`/`403` |
+| **M2** | Sequenced live feed & accurate scorecard | ✅ Done | Legal-balls-only overs, extras (`WD`/`NB`), CRR/RRR, batting & bowling cards |
+| **M3** | Realtime WS fan-out (<1s) & replay | ✅ Done | 50-client test passed in **127ms**; race-free buffer replay on `/ws?matchId=demo&since=<seq>` |
+| **M4** | Predictions, locking, scoring, leaderboard | ✅ Done | Locked on over start, MongoDB unique index (`409`), 10/3/0 scoring, `$group` leaderboard |
+| **M5** | Realtime chat, rate limit, AI moderation | ✅ Done | 5 msgs/10s (`429`), abuse/slur/threat/spam blocked (`422`) |
+| **M6** | Non-blocking AI commentary & grounded Q&A | ✅ Done | Async commentary, `MatchFactSheet` grounding, refusals, post-LLM numeric verifier |
+| **M7** | Responsive UI, states, a11y basics | ✅ Done | Mobile-first tabs, desktop dual-column, loading/empty/error states, `aria-live` |
+| **G1** | Scale WS hub across 2 instances via Redis | ✅ Ready | Implemented via `REDIS_URL` (`server/hub/pubsub.ts` + `docker-compose.yml`) |
+| **G2** | AI innings summary (3 highlights) | ✅ Done | Auto-generated & persisted in `innings_summaries` at innings end |
+| **Bonus** | Push notifications for wickets | ✅ Done | VAPID Web Push (`web-push` + `sw.js`) + in-browser notification fallback |
+| **Bonus** | Offline PWA scorecard | ✅ Done | `manifest.webmanifest`, `sw.js`, `localStorage` snapshot cache, offline banner |
+| **Bonus** | Voice "Ask the match" | ✅ Done | Web Speech API mic input + optional spoken answer (`speechSynthesis`) |
+
+### Required Contract Endpoints
+
+| Endpoint | Auth | Behavior |
+| --- | --- | --- |
+| `GET /api/health` | Public | Returns `{ "status": "ok", "stack": "MERN", "database": "mongodb", ... }` |
+| `POST /api/auth/signup` | Public | `{ email, password, name }` → `201 { token, user }` (role always `fan`) |
+| `POST /api/auth/login` | Public | `{ email, password }` → `200 { token, user }` |
+| `GET /api/matches` | Public | Lists matches including always-live `demo` |
+| `GET /api/matches/:id/balls?since=<seq>` | Public | Returns `{ balls: [...] }` strictly after `seq` |
+| `WS /ws?matchId=<id>&since=<seq>` | Public | Replays missed balls in order, then streams `{ type: "ball", seq, ... }` |
+| `POST /api/matches/:id/predictions` | Bearer | `{ innings, over, bucket }` (`0-5` \| `6-10` \| `11+`), `409` if locked/duplicate |
+| `GET /api/matches/:id/leaderboard` | Public | Ranked MongoDB aggregation `{ leaderboard: [...] }` |
+| `POST /api/matches/:id/chat` | Bearer | `{ text }`, `429` after 5/10s, `422` on abusive content |
+| `POST /api/matches/:id/ask` | Optional | `{ question }` → `{ answer, grounded, refused, provider }` |
+| `POST /api/matches/:id/simulate` | **Admin** | `401` unauth, `403` fan, `200` admin (`{ action?, outcome? }`) |
+
+---
+
+## AI Usage Log
+
+- **Development assistance**: Used an AI coding assistant (Antigravity / Gemini) to scaffold the TypeScript MERN architecture, Mongoose schemas, WebSocket replay buffer, Tailwind responsive UI, test suites, and documentation (`ARCHITECTURE.md`, `README.md`). All generated code was reviewed, typechecked, built, tested against a real local MongoDB 8.2 instance (17/17 passing), and deployed to Render + MongoDB Atlas.
+- **Runtime AI features in the app**:
+  - Supports **Gemini** (`GEMINI_API_KEY`), **Groq** (`GROQ_API_KEY`), or **OpenRouter** (`OPENROUTER_API_KEY`) via lightweight `fetch` calls.
+  - Ships with a deterministic **Grounded Fact Engine** (`server/ai/`) so commentary, Q&A refusals, moderation, and innings summaries stay accurate even without an external LLM key.
+  - Every LLM numeric claim is validated by `verifyAnswerNumbers()` against the authoritative `MatchFactSheet` before being returned to fans.
 
 ---
 
