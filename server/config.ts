@@ -44,7 +44,7 @@ export const config = {
   geminiApiKey: process.env.GEMINI_API_KEY?.trim() || '',
   geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-2.0-flash',
   groqApiKey: process.env.GROQ_API_KEY?.trim() || '',
-  groqModel: process.env.GROQ_MODEL?.trim() || 'llama-3.1-8b-instant',
+  groqModel: process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-20b',
   openRouterApiKey: process.env.OPENROUTER_API_KEY?.trim() || '',
   openRouterModel: process.env.OPENROUTER_MODEL?.trim() || 'meta-llama/llama-3.1-8b-instruct:free',
 

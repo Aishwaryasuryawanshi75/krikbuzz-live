@@ -42,7 +42,10 @@ export async function callLlm(options: GenerateOptions): Promise<{ text: string;
           },
         }),
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        console.warn(`[ai] ${provider} returned HTTP ${res.status}; falling back to grounded-engine.`);
+        return null;
+      }
       const data = (await res.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
       };
@@ -68,7 +71,10 @@ export async function callLlm(options: GenerateOptions): Promise<{ text: string;
           ],
         }),
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        console.warn(`[ai] ${provider} returned HTTP ${res.status}; falling back to grounded-engine.`);
+        return null;
+      }
       const data = (await res.json()) as {
         choices?: Array<{ message?: { content?: string } }>;
       };
@@ -96,7 +102,10 @@ export async function callLlm(options: GenerateOptions): Promise<{ text: string;
           ],
         }),
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        console.warn(`[ai] ${provider} returned HTTP ${res.status}; falling back to grounded-engine.`);
+        return null;
+      }
       const data = (await res.json()) as {
         choices?: Array<{ message?: { content?: string } }>;
       };
